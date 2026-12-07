@@ -74,6 +74,35 @@ constructors. Cross-correlate with
 under pressure) and `AE_HOST_MEMORY_NETDATA` (how much
 netdata was using).
 
+Use `AE_FATAL_ERRNO` as a clue, not a verdict. With `ENOMEM`,
+plenty of free memory and a small netdata RSS point to a limit
+rather than RAM: check the requested size and the commit and
+process limits below. Those two fields come from the saved status
+snapshot (possibly refreshed during the fatal shutdown), not from
+the moment of failure; RSS is the peak, and an unavailable memory
+sample reads as 100% free. Another errno, such as `EACCES`, points
+away from memory.
+A file-backed ARAL page whose file cannot be opened, sized or
+mapped also reports `out of memory`, with the path in
+`Additional details`. The event keeps 511 message bytes, so the
+path can be cut short or missing; the Agent's own fatal log line
+has all of it. Open and sizing failures log an error naming the
+path first, which usually leaves errno at zero, so
+`AE_FATAL_ERRNO` is empty there (agents with PR #24642; older
+ones may show a stale errno). A failed `mmap()` logs nothing
+before the fatal and usually keeps its errno.
+On agents that have it, the
+`Memory limits:` line in `AE_FATAL_MESSAGE` can help identify
+commit or process limits:
+`overcommit=2` with `commit=` near its limit is strict
+overcommit (Linux only; other platforms print
+`overcommit=? commit=?/?`); a finite `RLIMIT_AS` near `VmSize`
+(or `RLIMIT_DATA` near `VmData`) is a process limit. The values
+are read after the failure, so treat them as a snapshot.
+Linux can also refuse a mapping at `vm.max_map_count`, shown on
+the separate `O/S mmap limit` line. Its count covers only
+Netdata's own mmap calls, so a low count does not rule it out.
+
 Most useful slicers:
 - `AE_AGENT_DB_MODE` -- dbengine memory mode.
 - `AE_AGENT_DB_TIERS` -- number of tiers.
@@ -101,6 +130,35 @@ concurrent agent on the same host.
 Generic `fatal()` calls. Look at `AE_FATAL_MESSAGE` to find
 the panic message and `AE_FATAL_FUNCTION` to localize. Group
 by message to find the most common patterns.
+
+`DEADLOCK DETECTED: ... could not be acquired for N seconds`
+(3600 s spin) names the WAITER (`function '...'`), not the
+holder. A `[holder: ...]` suffix carries what the lock knows:
+
+- `SPINLOCK_TRACKED`: `tid=`, acquiring `func=`, `held_for=`;
+  or `NONE - lock shows unlocked, possible corruption/stuck
+  byte` when no holder is recorded.
+- `rw-spinlock read/write lock` (agents with the rw holder
+  change): `writer tid=` (or `no writer`), `same at the first
+  check`, `was tid=X at the first check` or `no writer at the
+  first check`, `(this thread)` on a self-deadlock, and
+  `reader count=` with min/max over the checks. These are samples about a minute apart: the reader
+  count includes readers caught mid-attempt, and `no writer`
+  can be a waiting writer's flicked bit. Treat them as leads.
+- No suffix: plain spinlock, waitq, or an older agent.
+
+`Failed to initialize SQLite` (`rrd_init`, metadata database) is
+mostly environmental. Agents with PR #24642 append
+`metadata database: <stage> [PRAGMA <name> | #<index>] failed:
+SQLite rc <n>, extended <n> (<text>), OS errno <n>` and whether
+the next start was asked to recover (rc 11) or reset (rc 26).
+`OS errno` is always printed; it is captured only for
+CANTOPEN/IOERR and is 0 otherwise. Windows agents print
+`Windows error <n>` (a `GetLastError()` code) instead and leave
+`AE_FATAL_ERRNO` empty. A requested reset means the
+next start attempts to move the database to `netdata-meta.bad`.
+Match the message by prefix. Older agents carry no reason, and
+their `AE_FATAL_ERRNO` is not SQLite's error.
 
 ### `no last status`
 

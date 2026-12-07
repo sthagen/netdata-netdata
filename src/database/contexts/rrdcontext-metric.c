@@ -2,21 +2,9 @@
 
 #include "rrdcontext-internal.h"
 
-void rrdmetric_trigger_updates(RRDMETRIC *rm, const char *function);
-
 inline const char *rrdmetric_acquired_id(RRDMETRIC_ACQUIRED *rma) {
     RRDMETRIC *rm = rrdmetric_acquired_value(rma);
     return string2str(rm->id);
-}
-
-inline const char *rrdmetric_acquired_name(RRDMETRIC_ACQUIRED *rma) {
-    RRDMETRIC *rm = rrdmetric_acquired_value(rma);
-    return string2str(rm->name);
-}
-
-inline bool rrdmetric_acquired_has_name(RRDMETRIC_ACQUIRED *rma) {
-    RRDMETRIC *rm = rrdmetric_acquired_value(rma);
-    return (rm->name && rm->name != rm->id);
 }
 
 inline STRING *rrdmetric_acquired_id_dup(RRDMETRIC_ACQUIRED *rma) {
@@ -24,9 +12,15 @@ inline STRING *rrdmetric_acquired_id_dup(RRDMETRIC_ACQUIRED *rma) {
     return string_dup(rm->id);
 }
 
-inline STRING *rrdmetric_acquired_name_dup(RRDMETRIC_ACQUIRED *rma) {
+// The id never changes, but the name is replaced while the metric is in use (rrdmetric_conflict_callback())
+// and the replaced string is freed. Holding the metric does not keep its current name alive: readers take
+// their own reference under the instance spinlock, which the writer holds while it swaps it.
+STRING *rrdmetric_acquired_name_dup(RRDMETRIC_ACQUIRED *rma) {
     RRDMETRIC *rm = rrdmetric_acquired_value(rma);
-    return string_dup(rm->name);
+    spinlock_lock(&rm->ri->spinlock);
+    STRING *name = string_dup(rm->name);
+    spinlock_unlock(&rm->ri->spinlock);
+    return name;
 }
 
 inline NETDATA_DOUBLE rrdmetric_acquired_last_stored_value(RRDMETRIC_ACQUIRED *rma) {
@@ -39,6 +33,14 @@ inline NETDATA_DOUBLE rrdmetric_acquired_last_stored_value(RRDMETRIC_ACQUIRED *r
     }
 
     return NAN;
+}
+
+// The same classification the query makes (query_target.c): read from the
+// RRDMETRIC's published algorithm, so a caller deciding units outside the
+// query path cannot disagree with the query about what it just summed.
+inline bool rrdmetric_acquired_stored_as_rates(RRDMETRIC_ACQUIRED *rma) {
+    RRDMETRIC *rm = rrdmetric_acquired_value(rma);
+    return rrdmetric_algorithm_atomic_load(rm) == RRD_ALGORITHM_INCREMENTAL;
 }
 
 inline bool rrdmetric_acquired_belongs_to_instance(RRDMETRIC_ACQUIRED *rma, RRDINSTANCE_ACQUIRED *ria) {
@@ -150,25 +152,33 @@ static bool rrdmetric_conflict_callback(const DICTIONARY_ITEM *item __maybe_unus
                        );
 #endif
 
-        SWAP(rm->uuid, rm_new->uuid);
+        // atomic: read without the dictionary lock through rrdmetric_uuid_id()
+        rm_new->uuid = __atomic_exchange_n(&rm->uuid, rm_new->uuid, __ATOMIC_RELAXED);
         rrd_flag_set_updated(rm, RRD_FLAG_UPDATE_REASON_CHANGED_METADATA);
     }
+
+    // a dimension re-created with the same id takes the metric over, even while the old dimension still
+    // exists: the old dimension's teardown (rrdmetric_rrddim_is_freed()) then finds it is no longer the owner
+    spinlock_lock(&rm->ri->spinlock);
 
     RRDDIM *rd = rrdmetric_rrddim_atomic_load(rm);
     RRDDIM *rd_new = rrdmetric_rrddim_atomic_load(rm_new);
 
-    if(rd && rd_new && rd != rd_new) {
+    if(rd != rd_new) {
         rrdmetric_rrddim_atomic_store(rm, rd_new);
-        rrd_flag_set_updated(rm, RRD_FLAG_UPDATE_REASON_CHANGED_LINKING);
+
+        if(rd && rd_new)
+            rrd_flag_set_updated(rm, RRD_FLAG_UPDATE_REASON_CHANGED_LINKING);
     }
 
-    if(rd != rd_new)
-        rrdmetric_rrddim_atomic_store(rm, rd_new);
-
+    // readers take their references to the name under the instance spinlock (rrdmetric_acquired_name_dup()),
+    // before the old one is released with rm_new
     if(rm->name != rm_new->name) {
         SWAP(rm->name, rm_new->name);
         rrd_flag_set_updated(rm, RRD_FLAG_UPDATE_REASON_CHANGED_METADATA);
     }
+
+    spinlock_unlock(&rm->ri->spinlock);
 
     if(rrdmetric_algorithm_atomic_load(rm) != rm_new->algorithm) {
         rrdmetric_algorithm_atomic_store(rm, rm_new->algorithm);
@@ -203,7 +213,7 @@ static bool rrdmetric_conflict_callback(const DICTIONARY_ITEM *item __maybe_unus
 // but the dictionary is now unlocked
 static void rrdmetric_react_callback(const DICTIONARY_ITEM *item __maybe_unused, void *value, void *rrdinstance __maybe_unused) {
     RRDMETRIC *rm = value;
-    rrdmetric_trigger_updates(rm, __FUNCTION__ );
+    rrdmetric_trigger_updates(rm);
 }
 
 void rrdmetrics_create_in_rrdinstance(RRDINSTANCE *ri) {
@@ -226,13 +236,13 @@ void rrdmetrics_destroy_from_rrdinstance(RRDINSTANCE *ri) {
 }
 
 // trigger post-processing of the rrdmetric, escalating changes to the rrdinstance it belongs
-void rrdmetric_trigger_updates(RRDMETRIC *rm, const char *function) {
+void rrdmetric_trigger_updates(RRDMETRIC *rm) {
     if(unlikely(rrd_flag_is_collected(rm)) && (!rrdmetric_rrddim_atomic_load(rm) || rrd_flag_check(rm, RRD_FLAG_UPDATE_REASON_DISCONNECTED_CHILD)))
         rrdmetric_set_archived(rm);
 
     if(rrd_flag_is_updated(rm) || !rrd_flag_check(rm, RRD_FLAG_LIVE_RETENTION)) {
         rrd_flag_set_updated(rm->ri, RRD_FLAG_UPDATE_REASON_TRIGGERED);
-        rrdcontext_queue_for_post_processing(rm->ri->rc, function, rrd_flags_get(rm));
+        rrdcontext_add_to_pp_queue(rm->ri->rc);
     }
 }
 
@@ -302,14 +312,31 @@ static ALWAYS_INLINE RRDMETRIC *rrddim_get_rrdmetric_with_trace(RRDDIM *rd, cons
 }
 
 inline void rrdmetric_rrddim_is_freed(RRDDIM *rd) {
-    RRDMETRIC *rm = rrddim_get_rrdmetric(rd);
-    if(unlikely(!rm)) return;
+    if(unlikely(!rd->rrdcontexts.rrdmetric)) {
+        netdata_log_error("RRDMETRIC: RRDDIM '%s' is not linked to an RRDMETRIC at %s()", rrddim_id(rd), __FUNCTION__);
+        return;
+    }
 
-    if(unlikely(rrd_flag_is_collected(rm)))
-        rrdmetric_set_archived(rm);
+    RRDMETRIC *rm = rrdmetric_acquired_value(rd->rrdcontexts.rrdmetric);
+    if(unlikely(!rm)) {
+        netdata_log_error("RRDMETRIC: RRDDIM '%s' lost the link to its RRDMETRIC at %s()", rrddim_id(rd), __FUNCTION__);
+        return;
+    }
 
-    rrdmetric_rrddim_atomic_store(rm, NULL);
-    rrdmetric_trigger_updates(rm, __FUNCTION__ );
+    // A dimension of a chart re-created with the same id may have taken the metric over
+    // (rrdmetric_conflict_callback()). Then the metric is not ours to archive: only release our reference.
+    spinlock_lock(&rm->ri->spinlock);
+    bool owned = rrdmetric_rrddim_atomic_load(rm) == rd;
+    if(owned) {
+        if(unlikely(rrd_flag_is_collected(rm)))
+            rrdmetric_set_archived(rm);
+
+        rrdmetric_rrddim_atomic_store(rm, NULL);
+    }
+    spinlock_unlock(&rm->ri->spinlock);
+
+    if(owned)
+        rrdmetric_trigger_updates(rm);
     rrdmetric_release(rd->rrdcontexts.rrdmetric);
     rd->rrdcontexts.rrdmetric = NULL;
     rrdmetric_not_collected_rrddim(rd);
@@ -326,7 +353,7 @@ inline void rrdmetric_updated_rrddim_flags(RRDDIM *rd) {
             rrdmetric_set_archived(rm);
     }
 
-    rrdmetric_trigger_updates(rm, __FUNCTION__ );
+    rrdmetric_trigger_updates(rm);
 }
 
 inline void rrdmetric_updated_rrddim_algorithm(RRDDIM *rd) {
@@ -340,7 +367,7 @@ inline void rrdmetric_updated_rrddim_algorithm(RRDDIM *rd) {
         rrd_flag_set_updated(rm, RRD_FLAG_UPDATE_REASON_CHANGED_METADATA);
     }
 
-    rrdmetric_trigger_updates(rm, __FUNCTION__ );
+    rrdmetric_trigger_updates(rm);
 }
 
 ALWAYS_INLINE void rrdmetric_collected_rrddim(RRDDIM *rd) {
@@ -358,5 +385,5 @@ ALWAYS_INLINE void rrdmetric_collected_rrddim(RRDDIM *rd) {
     // we use this variable to detect BEGIN/END without SET
     rm->ri->internal.collected_metrics_count++;
 
-    rrdmetric_trigger_updates(rm, __FUNCTION__ );
+    rrdmetric_trigger_updates(rm);
 }

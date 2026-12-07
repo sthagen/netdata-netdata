@@ -24,6 +24,8 @@ Module: ping
 
 This module measures round-trip time and packet loss by sending ping messages to network hosts.
 
+For each host it also charts the round-trip time of every reply as a distribution heatmap, which keeps occasional latency spikes and multiple latency levels visible at any time range.
+
 There are two operational modes:
 
 - **Privileged** (send raw ICMP ping, default). Requires the necessary permissions ([CAP_NET_RAW](https://man7.org/linux/man-pages/man7/capabilities.7.html) on Linux, `setuid` bit on other systems).
@@ -62,9 +64,6 @@ This collector supports collecting metrics from multiple instances of this integ
 
 This integration doesn't support auto-detection.
 
-#### Limits
-
-The default configuration for this integration does not impose any limits on data collection.
 
 #### Performance Impact
 
@@ -224,9 +223,9 @@ The following alerts are available:
 
 | Alert name  | On metric | Description |
 |:------------|:----------|:------------|
-| [ ping_host_reachable ](https://github.com/netdata/netdata/blob/master/src/health/health.d/ping.conf) | ping.host_packet_loss | network host ${label:host} reachability status |
-| [ ping_packet_loss ](https://github.com/netdata/netdata/blob/master/src/health/health.d/ping.conf) | ping.host_packet_loss | packet loss percentage to the network host ${label:host} over the last 10 minutes |
-| [ ping_host_latency ](https://github.com/netdata/netdata/blob/master/src/health/health.d/ping.conf) | ping.host_rtt | average latency to the network host ${label:host} over the last 10 seconds |
+| [ ping_host_reachable ](https://github.com/netdata/netdata/blob/master/src/health/health.d/ping.conf) | ping.host_packet_loss | Network host ${label:host} reachability status |
+| [ ping_packet_loss ](https://github.com/netdata/netdata/blob/master/src/health/health.d/ping.conf) | ping.host_packet_loss | Packet loss percentage to the network host ${label:host} over the last 10 minutes |
+| [ ping_host_latency ](https://github.com/netdata/netdata/blob/master/src/health/health.d/ping.conf) | ping.host_rtt | Average latency to the network host ${label:host} over the last 10 seconds |
 
 
 
@@ -254,6 +253,7 @@ Metrics:
 | Metric | Description | Dimensions | Unit |
 |:------|:------------|:----------|:----|
 | ping.host_rtt | Ping round-trip time | min, max, avg | milliseconds |
+| ping.host_rtt_distribution | Ping round-trip time distribution | 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, +Inf | replies/s |
 | ping.host_std_dev_rtt | Ping round-trip time standard deviation | std_dev | milliseconds |
 | ping.host_jitter | Ping latency jitter | mean, ewma, sma | milliseconds |
 | ping.host_rtt_variance | Ping round-trip time variance | variance | ms² |
@@ -335,9 +335,10 @@ docker logs netdata 2>&1 | grep ping
 
 #### Frequent ping timeouts
 
-The ping collector has no dedicated timeout setting. The per-host ping timeout is derived from `update_every` (approximately 90% of it when `update_every` is `1`, otherwise ~95%), and every host must complete all of its `packets` within that window.
+The ping collector has no dedicated timeout setting. The per-host ping timeout is derived from `update_every` (approximately 90% of it when `update_every` is `1`, otherwise ~95%), and every host must complete all of its `packets` within that window. Resolving a host name counts toward the window, so a slow or unreachable DNS server shortens it or fails the probe with a lookup `i/o timeout`.
 
 If you see frequent ping timeouts, try one or more of the following:
   - Raise `update_every` (for example from `1` to `2` or `5`). This widens the window each host has to reply and helps with slow or temporarily unreachable hosts.
   - Reduce `packets`. Each host must fit all of its packets within the window, so fewer packets means it finishes sooner and is less likely to exceed the timeout.
   - Reduce the number of `hosts` per job, or split them across multiple jobs, so fewer hosts are probed concurrently. This lowers local network and CPU pressure when a large host list is saturating the probe cycle.
+  - When host name lookups are slow, list IP addresses in `hosts`, or fix the DNS resolver the Agent host uses.

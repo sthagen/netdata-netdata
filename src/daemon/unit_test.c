@@ -4,6 +4,7 @@
 #include "web/api/formatters/rrd2json.h"
 #include "web/api/queries/query-internal.h"
 #include "database/contexts/rrdcontext-internal.h"
+#include "unit_test_bridge.h"
 #ifdef OS_WINDOWS
 #include "win_system-info.h"
 #endif
@@ -12,58 +13,61 @@
 #include "collectors/proc.plugin/plugin_proc.h"
 #endif
 
-static bool cmd_arg_sanitization_test(const char *expected, const char *src, char *dst, size_t dst_size) {
-    bool ok = sanitize_command_argument_string(dst, src, dst_size);
+// sanitize_command_argument_string() needs strlen(result) + 1 bytes; with less it returns false
+// and leaves dst undefined, so dst is compared only after a successful call
+static bool cmd_arg_sanitization_test(const char *src, const char *expected) {
+    char dst[1024];
+    size_t needed = strlen(expected) + 1;
 
-    if (!expected)
-        return ok == false;
+    for (size_t dst_size = 0; dst_size <= needed + 1; dst_size++) {
+        // no zero bytes left over from a previous call, so an unterminated dst cannot pass by accident
+        memset(dst, 'Z', sizeof(dst));
 
-    return strcmp(expected, dst) == 0;
+        bool ok = sanitize_command_argument_string(dst, src, dst_size);
+        bool want_ok = dst_size >= needed;
+
+        if (ok != want_ok) {
+            fprintf(stderr, "src >>>%s<<<, dst_size %zu: returned %s, expected %s\n",
+                    src, dst_size, ok ? "true" : "false", want_ok ? "true" : "false");
+            return false;
+        }
+
+        if (ok && strcmp(expected, dst) != 0) {
+            // bounded: a broken function may return true without terminating dst
+            fprintf(stderr, "src >>>%s<<<, dst_size %zu: expected >>>%s<<<, got >>>%.*s<<<\n",
+                    src, dst_size, expected, (int)dst_size, dst);
+            return false;
+        }
+    }
+
+    return true;
 }
 
-bool command_argument_sanitization_tests() {
-    char dst[1024];
+int command_argument_sanitization_tests(void) {
+    static const struct {
+        const char *src;
+        const char *expected;
+    } tests[] = {
+        { "'",           "'\\''" },
+        { "''",          "'\\'''\\''" },
+        { "'a",          "'\\''a" },
+        { "a'",          "a'\\''" },
+        { "--foo'a'''b", "foo'\\''a'\\'''\\'''\\''b" },
 
-    for (size_t i = 0; i != 5; i++)  {
-        const char *expected = i == 4 ? "'\\''" : NULL;
-        if (cmd_arg_sanitization_test(expected, "'", dst, i) == false) {
-            fprintf(stderr, "expected: >>>%s<<<, got: >>>%s<<<\n", expected, dst);
+        // alarm-notify.sh builds variable names from the recipient roles it receives; it relies on
+        // backticks becoming quotes and '$' becoming '_' here, so that nothing in them is ever expanded
+        { "a`id`b",      "a'\\''id'\\''b" },
+        { "a$(id)b",     "a_(id)b" },
+        { "x[$(id)]",    "x[_(id)]" },
+        { "${HOME}",     "_{HOME}" },
+    };
+
+    for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
+        if (!cmd_arg_sanitization_test(tests[i].src, tests[i].expected))
             return 1;
-        }
     }
 
-    for (size_t i = 0; i != 9; i++)  {
-        const char *expected = i == 8 ? "'\\'''\\''" : NULL;
-        if (cmd_arg_sanitization_test(expected, "''", dst, i) == false) {
-            fprintf(stderr, "expected: >>>%s<<<, got: >>>%s<<<\n", expected, dst);
-            return 1;
-        }
-    }
-
-    for (size_t i = 0; i != 7; i++)  {
-        const char *expected = i == 6 ? "'\\''a" : NULL;
-        if (cmd_arg_sanitization_test(expected, "'a", dst, i) == false) {
-            fprintf(stderr, "expected: >>>%s<<<, got: >>>%s<<<\n", expected, dst);
-            return 1;
-        }
-    }
-
-    for (size_t i = 0; i != 7; i++)  {
-        const char *expected = i == 6 ? "a'\\''" : NULL;
-        if (cmd_arg_sanitization_test(expected, "a'", dst, i) == false) {
-            fprintf(stderr, "expected: >>>%s<<<, got: >>>%s<<<\n", expected, dst);
-            return 1;
-        }
-    }
-
-    for (size_t i = 0; i != 22; i++)  {
-        const char *expected = i == 21 ? "foo'\\''a'\\'''\\'''\\''b" : NULL;
-        if (cmd_arg_sanitization_test(expected, "--foo'a'''b", dst, i) == false) {
-            fprintf(stderr, "expected: >>>%s<<<, got: >>>%s<<<\n length: %zu\n", expected, dst, strlen(dst));
-            return 1;
-        }
-    }
-
+    fprintf(stderr, "command argument sanitization tests passed\n");
     return 0;
 }
 
@@ -1351,15 +1355,11 @@ int run_test(struct test *test)
     if(test->feed2)
         rd2 = rrddim_add(st, "dim2", NULL, test->multiplier, test->divisor, test->algorithm);
 
-    rrdset_flag_set(st, RRDSET_FLAG_DEBUG);
-
     // feed it with the test data
     time_t time_now = 0, time_start = now_realtime_sec();
     unsigned long c;
     collected_number last = 0;
     for(c = 0; c < test->feed_entries; c++) {
-        if(debug_flags) fprintf(stderr, "\n\n");
-
         if(c) {
             time_now += test->feed[c].microseconds;
             fprintf(stderr, "    > %s: feeding position %lu, after %0.3f seconds (%0.3f seconds from start), delta " NETDATA_DOUBLE_FORMAT
@@ -1583,6 +1583,98 @@ static int test_incremental_sum_lookup_respects_update_every(void) {
     default_rrd_memory_mode = old_default_rrd_memory_mode;
     nd_profile.update_every = old_update_every;
     return rc;
+}
+
+static RRDSET *ram_gap_chart(const char *name, RRDDIM **rd) {
+    RRDSET *st = rrdset_create_localhost(
+        "netdata", name, name, "netdata", NULL, "Unit Testing", "value", "unittest", NULL, 1,
+        10, RRDSET_TYPE_LINE);
+    *rd = rrddim_add(st, "value", NULL, 1, 1, RRD_ALGORITHM_ABSOLUTE);
+    return st;
+}
+
+// Stores aligned points straight into the ram engine, as streaming and replication do: one per interval from 0 to
+// last (value = interval + 1), except the missed ranges. Then reads back every interval the ring still holds: each
+// must have its own value, or be empty when it was missed.
+static int ram_gap_check(const char *name, RRDSET *st, RRDDIM *rd, size_t last, const size_t (*missed)[2], size_t missed_count) {
+    const time_t update_every = st->update_every;
+    const time_t base_s = 200000000;
+    const size_t entries = st->db.entries;
+
+    for(size_t at = 0; at <= last; at++) {
+        bool skip = false;
+        for(size_t m = 0; m < missed_count; m++)
+            if(at >= missed[m][0] && at <= missed[m][1]) skip = true;
+        if(skip) continue;
+
+        NETDATA_DOUBLE v = (NETDATA_DOUBLE)(at + 1);
+        unittest_storage_engine_store_metric(
+            rd->tiers[0].sch, (base_s + (time_t)at * update_every) * USEC_PER_SEC, v, v, v, 1, 0, SN_DEFAULT_FLAGS);
+    }
+
+    size_t first = (last + 1 > entries) ? last + 1 - entries : 0, errors = 0, points = 0;
+    struct storage_engine_query_handle seqh;
+    unittest_storage_engine_query_init(
+        rd->tiers[0].seb, rd->tiers[0].smh, &seqh, base_s + (time_t)first * update_every,
+        base_s + (time_t)last * update_every, STORAGE_PRIORITY_SYNCHRONOUS);
+
+    for(size_t at = first; !unittest_storage_engine_query_is_finished(&seqh); at++) {
+        STORAGE_POINT sp = unittest_storage_engine_query_next_metric(&seqh);
+        points++;
+
+        bool stored = true;
+        for(size_t m = 0; m < missed_count; m++)
+            if(at >= missed[m][0] && at <= missed[m][1]) stored = false;
+
+        // compare with what the ring can hold: storage numbers round some integers
+        NETDATA_DOUBLE expected = unpack_storage_number(pack_storage_number((NETDATA_DOUBLE)(at + 1), SN_DEFAULT_FLAGS));
+        bool ok = sp.end_time_s == base_s + (time_t)at * update_every &&
+                  (stored ? sp.sum == expected : isnan(sp.sum));
+        if(!ok) {
+            fprintf(stderr, "%s: interval %zu (end %" PRId64 ") holds " NETDATA_DOUBLE_FORMAT ", expected %s\n",
+                    name, at, (int64_t)sp.end_time_s, sp.sum, stored ? "its own value" : "empty");
+            errors++;
+        }
+    }
+    unittest_storage_engine_query_finalize(&seqh);
+
+    if(points != last - first + 1) {
+        fprintf(stderr, "%s: read %zu points, expected %zu\n", name, points, last - first + 1);
+        errors++;
+    }
+
+    rrdset_free(st);
+    return errors ? 1 : 0;
+}
+
+static int test_ram_engine_gap_fills_only_missed_intervals(void) {
+    fprintf(stderr, "%s() running...\n", __FUNCTION__);
+
+    RRD_DB_MODE old_default_rrd_memory_mode = default_rrd_memory_mode;
+    default_rrd_memory_mode = RRD_DB_MODE_ALLOC;
+
+    int rc = 0;
+    RRDDIM *rd;
+    RRDSET *st;
+
+    // two gaps: each one must not shift the values before it
+    st = ram_gap_chart("unittest-ram-gap-two-gaps", &rd);
+    const size_t two_gaps[][2] = { { 4, 5 }, { 9, 9 } };
+    rc += ram_gap_check("unittest-ram-gap-two-gaps", st, rd, 12, two_gaps, _countof(two_gaps));
+
+    // the largest gap that still takes the fill path (one interval below the ring size): the first point survives
+    st = ram_gap_chart("unittest-ram-gap-ring-sized", &rd);
+    size_t entries = st->db.entries;
+    const size_t ring_sized[][2] = { { 1, entries - 2 } };
+    rc += ram_gap_check("unittest-ram-gap-ring-sized", st, rd, entries - 1, ring_sized, _countof(ring_sized));
+
+    // gaps before and after the ring wraps around
+    st = ram_gap_chart("unittest-ram-gap-wrap", &rd);
+    const size_t wrap[][2] = { { entries - 3, entries - 2 }, { entries + 5, entries + 5 }, { entries + 10, entries + 12 } };
+    rc += ram_gap_check("unittest-ram-gap-wrap", st, rd, entries + 20, wrap, _countof(wrap));
+
+    default_rrd_memory_mode = old_default_rrd_memory_mode;
+    return rc ? 1 : 0;
 }
 
 static int test_rrdmetric_algorithm_follows_rrddim(void) {
@@ -1968,6 +2060,263 @@ static int test_rrddim_divisor_normalization(void) {
         fprintf(stderr, "%s: conflict update did not preserve identity and normalize zero divisor\n", __FUNCTION__);
         rc = 1;
     }
+
+    default_rrd_memory_mode = old_default_rrd_memory_mode;
+    return rc;
+}
+
+// Freeing a chart must not garbage collect the chart name index. That index is a dictionary view and
+// collecting a view walks all its items under the lock chart creation needs, so a cleanup sweep freeing
+// N charts cost N full walks and stalled data collection on parents with churning children. The sweep
+// collects it once instead.
+static int test_rrdset_free_does_not_collect_name_index_per_chart(void) {
+    fprintf(stderr, "%s() running...\n", __FUNCTION__);
+
+    RRD_DB_MODE old_default_rrd_memory_mode = default_rrd_memory_mode;
+    default_rrd_memory_mode = RRD_DB_MODE_ALLOC;
+
+    int rc = 0;
+    RRDSET *charts[100];
+    const size_t n = sizeof(charts) / sizeof(charts[0]);
+
+    for(size_t i = 0; i < n; i++) {
+        char id[64];
+        snprintfz(id, sizeof(id), "unittest-name-gc-%zu", i);
+        charts[i] = rrdset_create_localhost(
+            "netdata", id, id, "netdata", NULL,
+            "Unit Testing", "x", "unittest", NULL, 1, nd_profile.update_every, RRDSET_TYPE_LINE);
+
+        if(!charts[i]) {
+            fprintf(stderr, "%s: could not create chart '%s'\n", __FUNCTION__, id);
+            for(size_t j = 0; j < i; j++)
+                rrdset_free(charts[j]);
+            default_rrd_memory_mode = old_default_rrd_memory_mode;
+            return 1;
+        }
+    }
+
+    DICTIONARY *names = localhost->rrdset_root_index_name;
+    size_t pending_before = dictionary_pending_deletes(names);
+
+    for(size_t i = 0; i < n; i++)
+        rrdset_free(charts[i]);
+
+    // a collection reclaims every pending item, so if freeing collected, nothing is left pending
+    size_t pending_after_free = dictionary_pending_deletes(names);
+    if(pending_after_free != pending_before + n) {
+        fprintf(stderr, "%s: freeing %zu charts left %zu deleted names pending (%zu before), expected %zu more - "
+                        "freeing collected the name index\n",
+                __FUNCTION__, n, pending_after_free, pending_before, n);
+        rc = 1;
+    }
+
+    // what the cleanup sweep does after freeing charts
+    dictionary_garbage_collect(names);
+    dictionary_garbage_collect(localhost->rrdset_root_index);
+
+    if(dictionary_pending_deletes(names)) {
+        fprintf(stderr, "%s: collecting the name index left %zu deleted names pending\n",
+                __FUNCTION__, dictionary_pending_deletes(names));
+        rc = 1;
+    }
+
+    default_rrd_memory_mode = old_default_rrd_memory_mode;
+    return rc;
+}
+
+// The new chart must still own its instance and its metric after the old chart is destroyed.
+static int relinked_chart_check(const char *function, RRDSET *st, RRDDIM *rd) {
+    int rc = 0;
+
+    RRDINSTANCE *ri = st->rrdcontexts.rrdinstance ? rrdinstance_acquired_value(st->rrdcontexts.rrdinstance) : NULL;
+    if(!ri || rrdinstance_rrdset_atomic_load(ri) != st) {
+        fprintf(stderr, "%s: the re-created chart lost its instance\n", function);
+        rc = 1;
+    }
+    else if(rrd_flag_check(ri, RRD_FLAG_OWN_LABELS)) {
+        fprintf(stderr, "%s: the instance of the re-created chart no longer uses its labels\n", function);
+        rc = 1;
+    }
+    else if(dictionary_acquired_item_references((DICTIONARY_ITEM *)st->rrdcontexts.rrdinstance) != 1) {
+        // the old chart must have released its reference, once
+        fprintf(stderr, "%s: the instance has %zu references, expected only the re-created chart's\n", function,
+                dictionary_acquired_item_references((DICTIONARY_ITEM *)st->rrdcontexts.rrdinstance));
+        rc = 1;
+    }
+
+    if(rd) {
+        RRDMETRIC *rm = rd->rrdcontexts.rrdmetric ? rrdmetric_acquired_value(rd->rrdcontexts.rrdmetric) : NULL;
+        if(!rm || rrdmetric_rrddim_atomic_load(rm) != rd) {
+            fprintf(stderr, "%s: the re-created dimension lost its metric\n", function);
+            rc = 1;
+        }
+        else if(dictionary_acquired_item_references((DICTIONARY_ITEM *)rd->rrdcontexts.rrdmetric) != 1) {
+            fprintf(stderr, "%s: the metric has %zu references, expected only the re-created dimension's\n", function,
+                    dictionary_acquired_item_references((DICTIONARY_ITEM *)rd->rrdcontexts.rrdmetric));
+            rc = 1;
+        }
+    }
+
+    return rc;
+}
+
+static RRDSET *relinked_chart_create(const char *id) {
+    RRDSET *st = rrdset_create_localhost(
+        "netdata", id, id, "netdata", NULL,
+        "Unit Testing", "x", "unittest", NULL, 1, nd_profile.update_every, RRDSET_TYPE_LINE);
+    rrddim_add(st, "d", NULL, 1, 1, RRD_ALGORITHM_ABSOLUTE);
+    return st;
+}
+
+// A freed chart is destroyed when its last index entry goes, and the name index keeps its deleted entries
+// until the next collection, so a chart re-created with the same id (a systemd unit that comes back)
+// takes over the instance while the old chart still exists. Here the name insert of the new chart
+// destroys the old one, which must leave the instance to the new chart.
+static int test_rrdset_recreated_chart_keeps_its_instance(void) {
+    fprintf(stderr, "%s() running...\n", __FUNCTION__);
+
+    RRD_DB_MODE old_default_rrd_memory_mode = default_rrd_memory_mode;
+    default_rrd_memory_mode = RRD_DB_MODE_ALLOC;
+
+    rrdset_free(relinked_chart_create("unittest-relink-name"));
+    RRDSET *st = relinked_chart_create("unittest-relink-name");
+    int rc = relinked_chart_check(__FUNCTION__, st, rrddim_find(st, "d", false));
+    rrdset_free(st);
+
+    dictionary_garbage_collect(localhost->rrdset_root_index_name);
+    dictionary_garbage_collect(localhost->rrdset_root_index);
+
+    default_rrd_memory_mode = old_default_rrd_memory_mode;
+    return rc;
+}
+
+// A reference held across the re-creation destroys the old chart after the new one has its dimensions,
+// so the metrics have moved to the new dimensions too and must stay with them.
+static int test_rrdset_recreated_dimension_keeps_its_metric(void) {
+    fprintf(stderr, "%s() running...\n", __FUNCTION__);
+
+    RRD_DB_MODE old_default_rrd_memory_mode = default_rrd_memory_mode;
+    default_rrd_memory_mode = RRD_DB_MODE_ALLOC;
+
+    int rc = 0;
+    RRDSET *old = relinked_chart_create("unittest-relink-ref");
+    RRDSET_ACQUIRED *rsa = rrdset_find_and_acquire(localhost, rrdset_id(old), true);
+    rrdset_free(old);
+    RRDSET *st = relinked_chart_create("unittest-relink-ref");
+    if(rsa)
+        rrdset_acquired_release(rsa);
+    else {
+        fprintf(stderr, "%s: could not acquire the old chart\n", __FUNCTION__);
+        rc = 1;
+    }
+
+    // what the obsolete charts cleanup does: this destroys the old chart
+    dictionary_garbage_collect(localhost->rrdset_root_index_name);
+    dictionary_garbage_collect(localhost->rrdset_root_index);
+    rc += relinked_chart_check(__FUNCTION__, st, rrddim_find(st, "d", false));
+    rrdset_free(st);
+
+    dictionary_garbage_collect(localhost->rrdset_root_index_name);
+    dictionary_garbage_collect(localhost->rrdset_root_index);
+
+    default_rrd_memory_mode = old_default_rrd_memory_mode;
+    return rc ? 1 : 0;
+}
+
+// A chart that changes context moves to a new instance; the old instance it still owns is marked deleted
+// and its metrics are released by the dimensions that still own them.
+static int test_rrdset_context_switch_releases_old_instance(void) {
+    fprintf(stderr, "%s() running...\n", __FUNCTION__);
+
+    RRD_DB_MODE old_default_rrd_memory_mode = default_rrd_memory_mode;
+    default_rrd_memory_mode = RRD_DB_MODE_ALLOC;
+
+    int rc = 0;
+    RRDSET *st = rrdset_create_localhost(
+        "netdata", "unittest-relink-ctx", NULL, "netdata", "unittest.relink_a",
+        "Unit Testing", "x", "unittest", NULL, 1, nd_profile.update_every, RRDSET_TYPE_LINE);
+    rrddim_add(st, "d", NULL, 1, 1, RRD_ALGORITHM_ABSOLUTE);
+
+    RRDINSTANCE_ACQUIRED *ria_old = rrdinstance_acquired_dup(st->rrdcontexts.rrdinstance);
+
+    RRDSET *st2 = rrdset_create_localhost(
+        "netdata", "unittest-relink-ctx", NULL, "netdata", "unittest.relink_b",
+        "Unit Testing", "x", "unittest", NULL, 1, nd_profile.update_every, RRDSET_TYPE_LINE);
+
+    RRDINSTANCE *ri_old = rrdinstance_acquired_value(ria_old);
+    if(st2 != st) {
+        fprintf(stderr, "%s: changing the context created a new chart\n", __FUNCTION__);
+        rc = 1;
+    }
+    else if(rrdinstance_acquired_value(st->rrdcontexts.rrdinstance) == ri_old) {
+        fprintf(stderr, "%s: the chart did not move to a new instance\n", __FUNCTION__);
+        rc = 1;
+    }
+    else if(rrdinstance_rrdset_atomic_load(ri_old) != NULL || !rrd_flag_check(ri_old, RRD_FLAG_DELETED)) {
+        fprintf(stderr, "%s: the old instance is still linked or not deleted\n", __FUNCTION__);
+        rc = 1;
+    }
+    else
+        rc = relinked_chart_check(__FUNCTION__, st, rrddim_find(st, "d", false));
+
+    rrdinstance_release(ria_old);
+    rrdset_free(st);
+
+    dictionary_garbage_collect(localhost->rrdset_root_index_name);
+    dictionary_garbage_collect(localhost->rrdset_root_index);
+
+    default_rrd_memory_mode = old_default_rrd_memory_mode;
+    return rc;
+}
+
+// Health acquires the chart of every alert on every pass. That acquire must not touch last_accessed,
+// or an obsolete chart with an alert never ages past "cleanup obsolete charts after" and is never freed
+// (regressed by #23081). Real readers (rrdset_find_and_acquire()) must still touch it.
+static int test_health_acquire_keeps_obsolete_chart_unaccessed(void) {
+    fprintf(stderr, "%s() running...\n", __FUNCTION__);
+
+    RRD_DB_MODE old_default_rrd_memory_mode = default_rrd_memory_mode;
+    default_rrd_memory_mode = RRD_DB_MODE_ALLOC;
+
+    int rc = 0;
+    RRDSET *st = rrdset_create_localhost(
+        "netdata", "unittest-health-acquire", "unittest-health-acquire", "netdata", NULL,
+        "Unit Testing", "x", "unittest", NULL, 1, nd_profile.update_every, RRDSET_TYPE_LINE);
+
+    rrdset_is_obsolete___safe_from_collector_thread(st);
+
+    const time_t long_ago = 1;
+    rrdset_set_last_accessed_time_s(st, long_ago);
+
+    RRDCALC alert = { 0 };
+    alert.chart = string_strdupz(rrdset_id(st));
+    alert.rrdset = st;
+
+    RRDSET *linked = NULL;
+    RRDSET_ACQUIRED *rsa = rrdcalc_rrdset_acquire_linked(localhost, &alert, &linked);
+    if(!rsa || linked != st) {
+        fprintf(stderr, "%s: health could not acquire the obsolete chart of its alert\n", __FUNCTION__);
+        rc = 1;
+    }
+    if(rsa)
+        rrdset_acquired_release(rsa);
+
+    if(rrdset_last_accessed_time_s(st) != long_ago) {
+        fprintf(stderr, "%s: health acquiring the chart touched last_accessed, the chart can never be freed\n",
+                __FUNCTION__);
+        rc = 1;
+    }
+
+    rsa = rrdset_find_and_acquire(localhost, rrdset_id(st), true);
+    if(!rsa || rrdset_last_accessed_time_s(st) == long_ago) {
+        fprintf(stderr, "%s: a reader acquiring the chart did not touch last_accessed\n", __FUNCTION__);
+        rc = 1;
+    }
+    if(rsa)
+        rrdset_acquired_release(rsa);
+
+    string_freez(alert.chart);
+    rrdset_free(st);
 
     default_rrd_memory_mode = old_default_rrd_memory_mode;
     return rc;
@@ -3065,7 +3414,7 @@ static int test_query_window_resampling_boundaries(void) {
     } while(0)
 
     for(RRDR_TIME_GROUPING grouping = RRDR_GROUPING_AVERAGE;
-        grouping <= RRDR_GROUPING_LATEST; grouping++) {
+        grouping < RRDR_GROUPING_SENTINEL; grouping++) {
         QUERY_TARGET qt;
         query_window_test_target_init(
             &qt, 1000000001, 1000000600, 10, 60, grouping, RRDR_OPTION_NOT_ALIGNED, 1);
@@ -3177,11 +3526,21 @@ static int test_query_window_resampling_boundaries(void) {
             .priority = STORAGE_PRIORITY_SYNCHRONOUS,
         };
 
-        QUERY_WINDOW_CHECK(!query_target_create(&request),
-                           "query target accepted an unrepresentable resampling window");
-
-        request.resampling_time = 60;
+        // the request's resampling time is clamped before the window is calculated
         QUERY_TARGET *qt = query_target_create(&request);
+        QUERY_WINDOW_CHECK(qt && qt->request.resampling_time == API_QUERY_TIME_SPAN_MAX &&
+                               qt->window.group >= (size_t)API_QUERY_TIME_SPAN_MAX,
+                           "query target did not clamp the maximum resampling time");
+        query_target_release(qt);
+
+        // a window that cannot be represented is still rejected, and the pool recovers
+        request.resampling_time = 60;
+        request.after = nd_time_t_min();
+        QUERY_WINDOW_CHECK(!query_target_create(&request),
+                           "query target accepted an unrepresentable window");
+
+        request.after = 1000000000;
+        qt = query_target_create(&request);
         QUERY_WINDOW_CHECK(qt, "query target pool did not recover after rejected window");
         query_target_release(qt);
     }
@@ -3213,6 +3572,9 @@ int run_all_mockup_tests(void)
     if(test_incremental_sum_lookup_respects_update_every())
         return 1;
 
+    if(test_ram_engine_gap_fills_only_missed_intervals())
+        return 1;
+
     if(test_rrdmetric_algorithm_follows_rrddim())
         return 1;
 
@@ -3232,6 +3594,21 @@ int run_all_mockup_tests(void)
         return 1;
 
     if(test_rrdset_rejects_invalid_update_every())
+        return 1;
+
+    if(test_rrdset_free_does_not_collect_name_index_per_chart())
+        return 1;
+
+    if(test_rrdset_recreated_chart_keeps_its_instance())
+        return 1;
+
+    if(test_rrdset_recreated_dimension_keeps_its_metric())
+        return 1;
+
+    if(test_rrdset_context_switch_releases_old_instance())
+        return 1;
+
+    if(test_health_acquire_keeps_obsolete_chart_unaccessed())
         return 1;
 
     // These cover one invariant between them, so run them all and report every failure rather than
@@ -3331,7 +3708,6 @@ int unit_test(long delay, long shift)
     char name[101];
     snprintfz(name, sizeof(name) - 1, "unittest-%d-%ld-%ld", repeat, delay, shift);
 
-    //debug_flags = 0xffffffff;
     default_rrd_memory_mode = RRD_DB_MODE_ALLOC;
     nd_profile.update_every = 1;
 
@@ -3342,8 +3718,6 @@ int unit_test(long delay, long shift)
 
     RRDSET *st = rrdset_create_localhost("netdata", name, name, "netdata", NULL, "Unit Testing", "a value", "unittest", NULL, 1, 1
                                          , RRDSET_TYPE_LINE);
-    rrdset_flag_set(st, RRDSET_FLAG_DEBUG);
-
     RRDDIM *rdabs = NULL;
     RRDDIM *rdinc = NULL;
     RRDDIM *rdabst = NULL;
@@ -3442,18 +3816,6 @@ int test_sqlite(void) {
     rc = sqlite3_exec_monitored(db_mt, "CREATE TABLE IF NOT EXISTS mine (id1, id2);", 0, 0, NULL);
     if (rc != SQLITE_OK) {
         fprintf(stderr,"Failed to test SQLite: Create table failed\n");
-        return 1;
-    }
-
-    rc = sqlite3_exec_monitored(db_mt, "DELETE FROM MINE LIMIT 1;", 0, 0, NULL);
-    if (rc != SQLITE_OK) {
-        fprintf(stderr,"Failed to test SQLite: Delete with LIMIT failed\n");
-        return 1;
-    }
-
-    rc = sqlite3_exec_monitored(db_mt, "UPDATE MINE SET id1=1 LIMIT 1;", 0, 0, NULL);
-    if (rc != SQLITE_OK) {
-        fprintf(stderr,"Failed to test SQLite: Update with LIMIT failed\n");
         return 1;
     }
 

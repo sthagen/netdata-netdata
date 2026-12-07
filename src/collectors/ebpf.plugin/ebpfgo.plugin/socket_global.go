@@ -109,6 +109,9 @@ func runSocketGlobalCollector(api *netdataapi.API, handle *SocketLegacyHandle, s
 	if updateEvery <= 0 {
 		updateEvery = socketDefaultUpdateEvery
 	}
+	if handle.Plan.Flavor == ObjectFlavorArena {
+		createArenaDropsChart(api, "socket", updateEvery)
+	}
 
 	if store != nil {
 		// Clear the SOCKET SHM flag when this goroutine exits so the C consumer
@@ -147,7 +150,10 @@ func runSocketGlobalCollector(api *netdataapi.API, handle *SocketLegacyHandle, s
 		}
 	}
 
-	collectAndPublish := func(usecSince int) {
+	collectAndPublish := func(sample netdataapi.SampleTime) {
+		if handle.Plan.Flavor == ObjectFlavorArena {
+			publishArenaDrops(api, "socket", handle.Runtime.ArenaDropped(), sample)
+		}
 		if shmPublisher == nil && shouldPublish && store != nil {
 			p, perr := NewSharedPidMemoryPublisher(productionSHMName, productionSEMName, handle.PidTableSize, uint32(updateEvery))
 			if perr != nil {
@@ -191,8 +197,7 @@ func runSocketGlobalCollector(api *netdataapi.API, handle *SocketLegacyHandle, s
 		}
 	}
 
-	collectAndPublish(0)
-	lastCollection := time.Now()
+	collectAndPublish(netdataapi.NewSampleTime(time.Now()))
 
 	ticker := time.NewTicker(time.Duration(updateEvery) * time.Second)
 	defer ticker.Stop()
@@ -204,9 +209,6 @@ func runSocketGlobalCollector(api *netdataapi.API, handle *SocketLegacyHandle, s
 		case <-ticker.C:
 		}
 
-		now := time.Now()
-		usecSince := max(int(now.Sub(lastCollection).Microseconds()), 0)
-		lastCollection = now
-		collectAndPublish(usecSince)
+		collectAndPublish(netdataapi.NewSampleTime(time.Now()))
 	}
 }
